@@ -42,6 +42,9 @@ class V4SceneCache:
     agent_track_dims: Optional[np.ndarray] = None
     agent_track_is_vru: Optional[np.ndarray] = None
     ego_origin: Optional[np.ndarray] = None  # rear-axle [x, y, heading]
+    # Optional NuRec fields (None on vanilla NAVSIM records)
+    vehicle_params: Optional[Tuple[float, float, float, float]] = None  # (width, length, rear_axle_to_center, wheel_base)
+    nurec_data: Optional[object] = None
 
     @property
     def scene_type(self):

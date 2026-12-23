@@ -52,10 +52,13 @@ class EPDMSReward:
     """
 
     def __init__(self, records: str, frames: Optional[str] = None, agents: str = "gt", device: str = "cuda", load_workers: int = 16,
-                 score_chunk: int = 8, use_ec: bool = True):
+                 score_chunk: int = 8, use_ec: bool = True, nurec_mode: str = "auto"):
         if agents != "gt":
             raise ValueError(f"agents={agents!r}: only the logged agents ('gt') are supported")
+        if nurec_mode not in ("auto", "vanilla", "nurec"):
+            raise ValueError(f"nurec_mode={nurec_mode!r}: expected 'auto', 'vanilla', or 'nurec'")
         self.agents, self.device, self.score_chunk, self.use_ec = agents, torch.device(device), score_chunk, use_ec
+        self.nurec_mode = nurec_mode
         self.reader = PackedSceneReader(records, lru_size=512)
         self.prev = {}
         if frames is not None:
@@ -116,25 +119,66 @@ class EPDMSReward:
                 prev_ego[t].to(self.device).double()[None], init[None], initial_time_us=[int(c.initial_time_us)]))
             initials.append(init[None])
         counts = [len(r) for r in requested]
-        simulated = list(self.simulator.simulate_proposals_torch(torch.cat(requested), torch.cat(initials)).split(counts))
+        has_custom_wb = any(getattr(c, "vehicle_params", None) is not None for c in caches)
+        if has_custom_wb:
+            wb_rows = []
+            for c, cnt in zip(caches, counts[:b]):
+                vp = getattr(c, "vehicle_params", None)
+                wb_val = float(vp[3]) if vp is not None else float(self.simulator.wheel_base)
+                wb_rows.append(torch.full((cnt,), wb_val, dtype=torch.float64, device=self.device))
+            for cnt in counts[b:]:
+                wb_rows.append(torch.full((cnt,), float(self.simulator.wheel_base), dtype=torch.float64, device=self.device))
+            wb_all = torch.cat(wb_rows)
+        else:
+            wb_all = None
+        simulated = list(self.simulator.simulate_proposals_torch(torch.cat(requested), torch.cat(initials), wheel_base=wb_all).split(counts))
         prev_states = {t: s[0] for t, s in zip(prev_tokens, simulated[b:])}
         states = simulated[:b]
 
         results = self._score(states, caches, imagined)
         return self._aggregate(states, caches, results, tokens, prev_links, prev_states, g)
 
+    def _use_nurec(self, cache) -> bool:
+        if self.nurec_mode == "vanilla":
+            return False
+        has_nurec = getattr(cache, "nurec_data", None) is not None
+        if self.nurec_mode == "nurec" and not has_nurec:
+            raise ValueError(f"nurec_mode='nurec' requested but record {cache.token} has no nurec_data")
+        return has_nurec
+
     def _score(self, states, caches, imagined):
-        """Full NAVSIM-v2 metrics of every simulated row, `score_chunk` scenes per batched call. `imagined` must be
-        None."""
+        """Full NAVSIM-v2 (or NuRec) metrics of every simulated row, `score_chunk` scenes per batched call."""
         if imagined is not None:
             raise ValueError("imagined agents are not supported")
         cfg = self.config
+        from navmax.full_scorer import TorchPDMResult
+        from navmax.nurec import score_nurec_scene_gpu
+
         out = []
         for lo in range(0, len(states), self.score_chunk):
             hi = min(lo + self.score_chunk, len(states))
             st, ca = states[lo:hi], caches[lo:hi]
+            is_nr = [self._use_nurec(c) for c in ca]
+            if all(is_nr):
+                coords = [state_array_to_coords_torch(s.double(), getattr(c, "vehicle_params", None))
+                          for s, c in zip(st, ca)]
+                packed = [packed_observation_to(c.packed_observation, self.device) for c in ca]
+                hits = polygon_intersections_batch([c[..., :4, :] for c in coords], packed)
+                for j, (s, cache) in enumerate(zip(st, ca)):
+                    nc, dac, ep, contact_t, coll_t = score_nurec_scene_gpu(
+                        s, cache, coords[j], packed[j], hits[j], cfg.progress_distance_threshold
+                    )
+                    ones = torch.ones_like(nc)
+                    multi = torch.stack((nc, dac, ones, ones))
+                    weighted = torch.stack((ep, ones, ones, ones, torch.zeros_like(nc)))
+                    scores = nc * dac * ep
+                    out.append(TorchPDMResult(multi, weighted, ep, coll_t, torch.full_like(coll_t, float("inf")),
+                                              scores, None, coords[j], None))
+                continue
+
             maps = score_map_metrics_batch(st, ca, scene_batch_size=len(st))
-            coords = [state_array_to_coords_torch(s.double()) for s in st]
+            coords = [state_array_to_coords_torch(s.double(), getattr(c, "vehicle_params", None) if nr else None)
+                      for s, c, nr in zip(st, ca, is_nr)]
             progress = progress_on_centerlines_batch(coords, [c.centerline for c in ca])
             comfort = history_comfort_batch(st, [c.packed_history_states for c in ca])
             packed = []
@@ -146,8 +190,18 @@ class EPDMSReward:
                          for s, c, p in zip(st, coords, packed)]
             projected_hits = polygon_intersections_batch([p[0] for p in projected], [p[1] for p in projected])
             for j, (s, cache) in enumerate(zip(st, ca)):
-                out.append(score_scene_full_gpu(s, cache, cfg, maps[j], None, progress[j], comfort[j], packed[j],
-                                                hits[j], projected_hits[j]))
+                if is_nr[j]:
+                    nc, dac, ep, contact_t, coll_t = score_nurec_scene_gpu(
+                        s, cache, coords[j], packed[j], hits[j], cfg.progress_distance_threshold
+                    )
+                    ones = torch.ones_like(nc)
+                    multi = torch.stack((nc, dac, ones, ones))
+                    weighted = torch.stack((ep, ones, ones, ones, torch.zeros_like(nc)))
+                    out.append(TorchPDMResult(multi, weighted, ep, coll_t, torch.full_like(coll_t, float("inf")),
+                                              nc * dac * ep, None, coords[j], None))
+                else:
+                    out.append(score_scene_full_gpu(s, cache, cfg, maps[j], None, progress[j], comfort[j], packed[j],
+                                                    hits[j], projected_hits[j]))
         return out
 
     def _aggregate(self, states, caches, results, tokens, prev_links, prev_states, g):
@@ -155,6 +209,7 @@ class EPDMSReward:
         sub = torch.full((b, g, len(SUBSCORES)), float("nan"), dtype=torch.float64, device=self.device)
         gate = torch.ones(b, g, dtype=torch.float64, device=self.device)                # NC * DAC
         human = torch.zeros(b, 2, dtype=torch.float64, device=self.device)        # the human's raw NC, TTC
+        nurec_mask = torch.zeros(b, dtype=torch.bool, device=self.device)
         for i, (s, cache, r) in enumerate(zip(states, caches, results)):
             p, h = 2, 1
             human[i] = torch.stack([r.multi_metrics[0, h], r.weighted_metrics[1, h]])
@@ -163,20 +218,28 @@ class EPDMSReward:
             filt_weighted = weighted[:, h] == 0
             multi = torch.where(filt_multi[:, None], torch.ones_like(multi), multi)
             weighted = torch.where(filt_weighted[:, None], torch.ones_like(weighted), weighted)
-            raw_gate = r.multi_metrics.prod(0)
             cand = torch.arange(p, p + g, device=self.device)
-            norm = torch.maximum(r.progress_raw[0] * raw_gate[0], r.progress_raw[cand] * raw_gate[cand])
-            ep = torch.where(norm > self.config.progress_distance_threshold,
-                             (r.progress_raw[cand] / norm).clamp(0, 1), torch.ones_like(norm))
-            nc, dac, tlc, ddc = multi[0, cand], multi[1, cand], multi[2, cand], multi[3, cand]
-            ttc, lk, hc = weighted[1, cand], weighted[2, cand], r.weighted_metrics[3, cand]
-            ec = torch.full_like(ep, float("nan"))
-            link = prev_links[i]
-            if link is not None:
-                overlap = int(round(link[1] / 0.1))
-                prev = prev_states[link[0]]
-                ec = two_frame_extended_comfort_gpu(s[cand, :HORIZON - overlap],
-                                                    prev[overlap:][None].expand(g, -1, -1), 0.1)
+            if self._use_nurec(cache):
+                nurec_mask[i] = True
+                # NuRec: EP is already normalized in [0, 1] and human-filtered (if human EP == 0 -> 1.0)
+                ep = weighted[0, cand]
+                nc, dac, tlc, ddc = multi[0, cand], multi[1, cand], multi[2, cand], multi[3, cand]
+                ttc, lk, hc = weighted[1, cand], weighted[2, cand], weighted[3, cand]
+                ec = torch.full_like(ep, float("nan"))
+            else:
+                raw_gate = r.multi_metrics.prod(0)
+                norm = torch.maximum(r.progress_raw[0] * raw_gate[0], r.progress_raw[cand] * raw_gate[cand])
+                ep = torch.where(norm > self.config.progress_distance_threshold,
+                                 (r.progress_raw[cand] / norm).clamp(0, 1), torch.ones_like(norm))
+                nc, dac, tlc, ddc = multi[0, cand], multi[1, cand], multi[2, cand], multi[3, cand]
+                ttc, lk, hc = weighted[1, cand], weighted[2, cand], r.weighted_metrics[3, cand]
+                ec = torch.full_like(ep, float("nan"))
+                link = prev_links[i]
+                if link is not None:
+                    overlap = int(round(link[1] / 0.1))
+                    prev = prev_states[link[0]]
+                    ec = two_frame_extended_comfort_gpu(s[cand, :HORIZON - overlap],
+                                                        prev[overlap:][None].expand(g, -1, -1), 0.1)
             sub[i] = torch.stack([nc, dac, ddc, tlc, ep, ttc, lk, hc, ec], -1)
             gate[i] = nc * dac
         has_ec = torch.isfinite(sub[..., 8])
@@ -184,5 +247,7 @@ class EPDMSReward:
                         + 2 * torch.nan_to_num(sub[..., 8]))
         w = weighted_sum / torch.where(has_ec, 16.0, 14.0)
         m = sub[..., 2] * sub[..., 3]
-        score = gate * m * w
+        epdms = gate * m * w
+        nurec_score = gate * sub[..., 4]
+        score = torch.where(nurec_mask[:, None], nurec_score, epdms)
         return dict(score=score.float(), subscores=sub.float(), has_ec=has_ec, human_nc_ttc=human.float())

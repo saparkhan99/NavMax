@@ -254,6 +254,7 @@ def build_tree_record(token: str, cache, sampling=None):
         ego_state_to_state_array)
     from navmax.full_scorer import dense_observation_to_ragged, extract_history_states, pack_observation
     from navmax.map_scorer import _pack_polygon_map
+    from navmax.nurec import extract_nurec_scene_data, extract_vehicle_params
     from navmax.v4_cache import PackedMapProxy, V4SceneCache
 
     sampling = sampling or TrajectorySampling(num_poses=40, interval_length=0.1)
@@ -263,6 +264,8 @@ def build_tree_record(token: str, cache, sampling=None):
     frames = [cache.observation[t] for t in range(horizon)]
     observation_tokens = tuple(sorted(set(token for frame in frames for token in frame.tokens)))
     rear = cache.ego_state.rear_axle
+    nurec_data = extract_nurec_scene_data(cache, horizon)
+    vehicle_params = extract_vehicle_params(cache) if nurec_data is not None else None
     return V4SceneCache(
         token=token,
         log_name=cache.log_name,
@@ -288,6 +291,8 @@ def build_tree_record(token: str, cache, sampling=None):
         agent_track_dims=tracks[3],
         agent_track_is_vru=tracks[4],
         ego_origin=np.asarray((rear.x, rear.y, rear.heading), np.float64),
+        vehicle_params=vehicle_params,
+        nurec_data=nurec_data,
     )
 
 
@@ -299,10 +304,14 @@ def build_eval_record(token: str, cache, sampling=None, model_features=None):
         ego_state_to_state_array)
     from navmax.full_scorer import extract_history_states, pack_observation
     from navmax.map_scorer import _pack_polygon_map
+    from navmax.nurec import extract_nurec_scene_data, extract_vehicle_params
     from navmax.v4_cache import PackedMapProxy, V4SceneCache
 
     sampling = sampling or TrajectorySampling(num_poses=40, interval_length=0.1)
+    horizon = sampling.num_poses + 1
     indices = _map_indices(cache)
+    nurec_data = extract_nurec_scene_data(cache, horizon)
+    vehicle_params = extract_vehicle_params(cache) if nurec_data is not None else None
     return V4SceneCache(
         token,
         cache.log_name,
@@ -316,8 +325,10 @@ def build_eval_record(token: str, cache, sampling=None, model_features=None):
         PackedMapProxy(_pack_polygon_map(cache.drivable_area_map)),
         indices,
         np.asarray(cache.centerline.linestring.coords, np.float64),
-        pack_observation(cache.observation, sampling.num_poses + 1, "cpu"),
+        pack_observation(cache.observation, horizon, "cpu"),
         extract_history_states(cache.past_human_trajectory),
+        vehicle_params=vehicle_params,
+        nurec_data=nurec_data,
     )
 
 

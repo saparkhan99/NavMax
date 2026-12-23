@@ -4,7 +4,7 @@ The NumPy :class:`PDMSimulator` remains version 1 and the semantic reference.  T
 opt-in version 2 implementation intended for large packed proposal batches.
 """
 
-from typing import Sequence, Union
+from typing import Optional, Sequence, Union
 
 import numpy as np
 import torch
@@ -162,6 +162,7 @@ class TorchPDMSimulator:
     def _commands(
         self, requested: torch.Tensor, current: torch.Tensor, step: int,
         velocity: torch.Tensor, curvature: torch.Tensor,
+        wheel_base: Union[float, torch.Tensor],
     ) -> torch.Tensor:
         reference = requested[:, step]
         dx, dy = current[:, 0] - reference[:, 0], current[:, 1] - reference[:, 1]
@@ -200,7 +201,7 @@ class TorchPDMSimulator:
         for k in range(self.horizon):
             F = eye[None].expand(batch, -1, -1).clone()
             F[:, 0, 1] = velocity_window[:, k] * self.dt
-            F[:, 1, 2] = velocity_window[:, k] * self.dt / self.wheel_base
+            F[:, 1, 2] = velocity_window[:, k] * self.dt / wheel_base
             affine = torch.zeros((batch, 3), device=current.device, dtype=current.dtype)
             affine[:, 1] = -velocity_window[:, k] * curvature_window[:, k] * self.dt
             A = torch.bmm(F, A)
@@ -216,7 +217,8 @@ class TorchPDMSimulator:
         steer_rate = torch.where(should_stop, torch.zeros_like(steer_rate), steer_rate)
         return torch.stack((accel, steer_rate), dim=-1)
 
-    def _propagate(self, states: torch.Tensor, commands: torch.Tensor) -> torch.Tensor:
+    def _propagate(self, states: torch.Tensor, commands: torch.Tensor,
+                   wheel_base: Union[float, torch.Tensor]) -> torch.Tensor:
         dt = self.dt
         propagating = states.clone()
         accel, steering = states[:, 5], states[:, 7]
@@ -230,7 +232,7 @@ class TorchPDMSimulator:
         speed = propagating[:, 3]
         derivative[:, 0] = speed * torch.cos(propagating[:, 2])
         derivative[:, 1] = speed * torch.sin(propagating[:, 2])
-        derivative[:, 2] = speed * torch.tan(propagating[:, 7]) / self.wheel_base
+        derivative[:, 2] = speed * torch.tan(propagating[:, 7]) / wheel_base
         derivative[:, 3:5] = propagating[:, 5:7]
         derivative[:, 5:7] = 0.0
         derivative[:, 7] = propagating[:, 8]
@@ -242,7 +244,7 @@ class TorchPDMSimulator:
         output[:, 4] = 0.0
         output[:, 7] = torch.clamp(propagating[:, 7] + derivative[:, 7] * dt,
                                    -self.max_steering_angle, self.max_steering_angle)
-        output[:, 9] = output[:, 3] * torch.tan(output[:, 7]) / self.wheel_base
+        output[:, 9] = output[:, 3] * torch.tan(output[:, 7]) / wheel_base
         output[:, 5:7] = derivative[:, 3:5]
         output[:, 10] = (output[:, 9] - states[:, 9]) / dt
         output[:, 8] = derivative[:, 7]
@@ -250,6 +252,7 @@ class TorchPDMSimulator:
 
     def simulate_proposals_torch(
         self, states: torch.Tensor, initial_state: torch.Tensor,
+        wheel_base: Optional[Union[float, torch.Tensor]] = None,
     ) -> torch.Tensor:
         requested = states[:, :self.proposal_sampling.num_poses + 1].to(
             device=self.device, dtype=self.dtype)
@@ -258,13 +261,19 @@ class TorchPDMSimulator:
             initial = initial[None].expand(len(requested), -1)
         if initial.shape != (len(requested), 11):
             raise ValueError(f"expected initial state {(len(requested), 11)}, got {tuple(initial.shape)}")
+        if wheel_base is None:
+            wb: Union[float, torch.Tensor] = self.wheel_base
+        elif torch.is_tensor(wheel_base):
+            wb = wheel_base.to(device=self.device, dtype=self.dtype)
+        else:
+            wb = float(wheel_base)
         velocity, _, curvature, _ = velocity_curvature_profiles(
             requested[..., :3], self.dt, self.jerk_penalty, self.curvature_rate_penalty)
         output = torch.zeros_like(requested)
         output[:, 0] = initial
         for step in range(1, self.proposal_sampling.num_poses + 1):
-            commands = self._commands(requested, output[:, step - 1], step - 1, velocity, curvature)
-            output[:, step] = self._propagate(output[:, step - 1], commands)
+            commands = self._commands(requested, output[:, step - 1], step - 1, velocity, curvature, wb)
+            output[:, step] = self._propagate(output[:, step - 1], commands, wb)
         return output
 
     def simulate_proposals(

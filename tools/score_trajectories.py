@@ -99,19 +99,47 @@ def score(a):
         counts = [len(x) for x in requested]
         requested_all = torch.cat(requested, 0)
         initial_all = torch.cat([initial[i:i+1].expand(count, -1) for i, count in enumerate(counts)], 0)
-        simulated = list(simulator.simulate_proposals_torch(requested_all, initial_all).split(counts, 0))
-        results = score_scenes_full_gpu(simulated, scenes, config,
-                                        scene_batch_size=min(a.score_scene_batch_size, len(scenes)))
+        has_custom_wb = any(getattr(s, "vehicle_params", None) is not None for s in scenes)
+        if has_custom_wb:
+            wb_all = torch.cat([
+                torch.full((cnt,), float(s.vehicle_params[3]) if getattr(s, "vehicle_params", None) is not None
+                           else float(simulator.wheel_base), dtype=torch.float64, device=a.device)
+                for s, cnt in zip(scenes, counts)
+            ])
+        else:
+            wb_all = None
+        simulated = list(simulator.simulate_proposals_torch(requested_all, initial_all, wheel_base=wb_all).split(counts, 0))
+        use_nurec = (a.nurec_mode == "nurec") or (a.nurec_mode == "auto" and any(getattr(s, "nurec_data", None) is not None for s in scenes))
+        if use_nurec:
+            from navmax.full_scorer import TorchPDMResult, packed_observation_to, polygon_intersections_batch
+            from navmax.map_scorer import state_array_to_coords_torch
+            from navmax.nurec import score_nurec_scene_gpu
+            coords = [state_array_to_coords_torch(st.double(), getattr(s, "vehicle_params", None)) for st, s in zip(simulated, scenes)]
+            packed = [packed_observation_to(s.packed_observation, a.device) for s in scenes]
+            hits = polygon_intersections_batch([c[..., :4, :] for c in coords], packed)
+            results = []
+            for st, s, c_i, p_i, h_i in zip(simulated, scenes, coords, packed, hits):
+                nc, dac, ep, _, coll_t = score_nurec_scene_gpu(st, s, c_i, p_i, h_i, config.progress_distance_threshold)
+                ones = torch.ones_like(nc)
+                multi = torch.stack((nc, dac, ones, ones))
+                weighted = torch.stack((ep, ones, ones, ones, torch.zeros_like(nc)))
+                results.append(TorchPDMResult(multi, weighted, ep, coll_t, torch.full_like(coll_t, float("inf")), nc * dac * ep, None, c_i, None))
+        else:
+            results = score_scenes_full_gpu(simulated, scenes, config,
+                                            scene_batch_size=min(a.score_scene_batch_size, len(scenes)))
         _sync(a.device); timing["scoring"] += time.perf_counter()-tick
 
         for scene, states, result in zip(scenes, simulated, results):
             idx = 1
-            candidate_gate = result.multi_metrics[:, :2].prod(0)
-            candidate_norm = (result.progress_raw[:2] * candidate_gate).max()
-            candidate_progress = torch.where(
-                candidate_norm > config.progress_distance_threshold,
-                (result.progress_raw[idx] / candidate_norm).clamp(0, 1),
-                torch.ones((), dtype=torch.float64, device=result.progress_raw.device))
+            if use_nurec:
+                candidate_progress = result.weighted_metrics[WeightedMetricIndex.PROGRESS, idx]
+            else:
+                candidate_gate = result.multi_metrics[:, :2].prod(0)
+                candidate_norm = (result.progress_raw[:2] * candidate_gate).max()
+                candidate_progress = torch.where(
+                    candidate_norm > config.progress_distance_threshold,
+                    (result.progress_raw[idx] / candidate_norm).clamp(0, 1),
+                    torch.ones((), dtype=torch.float64, device=result.progress_raw.device))
             raw = np.array([
                 result.multi_metrics[MultiMetricIndex.NO_COLLISION, idx].item(),
                 result.multi_metrics[MultiMetricIndex.DRIVABLE_AREA, idx].item(),
@@ -127,7 +155,8 @@ def score(a):
                     result.multi_metrics[MultiMetricIndex.NO_COLLISION, 2].item(),
                     result.multi_metrics[MultiMetricIndex.DRIVABLE_AREA, 2].item(),
                     result.multi_metrics[MultiMetricIndex.DRIVING_DIRECTION, 2].item(),
-                    result.multi_metrics[MultiMetricIndex.TRAFFIC_LIGHT_COMPLIANCE, 2].item(), 1.0,
+                    result.multi_metrics[MultiMetricIndex.TRAFFIC_LIGHT_COMPLIANCE, 2].item(),
+                    result.weighted_metrics[WeightedMetricIndex.PROGRESS, 2].item() if use_nurec else 1.0,
                     result.weighted_metrics[WeightedMetricIndex.TTC, 2].item(),
                     result.weighted_metrics[WeightedMetricIndex.LANE_KEEPING, 2].item(), 1.0], np.float64)
                 visible[human == 0] = 1.0
@@ -151,7 +180,9 @@ def score(a):
 
     a.stage_output.parent.mkdir(parents=True, exist_ok=True)
     pd.to_pickle(dict(rows=rows, filtered_metrics=filtered, timing=timing,
-                      elapsed=time.perf_counter()-started), a.stage_output)
+                      elapsed=time.perf_counter()-started,
+                      nurec=(a.nurec_mode == "nurec" or (a.nurec_mode == "auto" and any(getattr(s, "nurec_data", None) is not None for s in scenes)) if len(tokens) else False)),
+                 a.stage_output)
     print(f"wrote {a.stage_output}: scenes={len(rows)} elapsed={time.perf_counter()-started:.1f}s")
 
 
@@ -164,14 +195,33 @@ def merge(a):
     if not paths:
         raise FileNotFoundError(a.stages)
     rows, filtered = [], []
+    is_nurec = False
     for path in paths:
         stage = pd.read_pickle(path)
         rows.extend(stage["rows"]); filtered.extend(stage["filtered_metrics"])
+        is_nurec = is_nurec or bool(stage.get("nurec", False))
     df = pd.DataFrame(rows)
     # Restore a stable common order after independently processed contiguous shards.
     order = np.argsort(df["token"].to_numpy())
     df = df.iloc[order].reset_index(drop=True)
     filtered = np.stack(filtered)[order]
+    if is_nurec:
+        # NuRec score = NC * DAC * EP (human-filtered)
+        nurec_score = filtered[:, 0] * filtered[:, 1] * filtered[:, 4]
+        result = df[["token", "valid", *NAMES]].copy()
+        result["two_frame_extended_comfort"] = np.nan
+        result["score_nurec"] = nurec_score
+        result["score_epdms_corrected"] = nurec_score
+        average = {"token": "average_all_frames", "valid": True}
+        for col in result.columns[2:]:
+            average[col] = result[col].mean(skipna=True)
+        result.loc[len(result)] = average
+        a.output.parent.mkdir(parents=True, exist_ok=True)
+        result.to_csv(a.output, index=False)
+        print(f"stages={len(paths)} scenes={len(df)} mode=nurec")
+        print(f"NuRec_score={100 * nurec_score.mean():.6f} (NC={filtered[:,0].mean():.4f} DAC={filtered[:,1].mean():.4f} EP={filtered[:,4].mean():.4f})")
+        print(f"wrote {a.output}")
+        return
     sampling = TrajectorySampling(num_poses=40, interval_length=0.1)
     mapping = infer_start_adjacent_mapping(df)
     if not a.navsim_aggregation:
@@ -252,6 +302,8 @@ def main():
     s.add_argument("--num-shards", type=int, default=1)
     s.add_argument("--limit", type=int, default=0)
     s.add_argument("--no-fast-map", action="store_true", help="test every map edge per point (same results, slower)")
+    s.add_argument("--nurec-mode", default="auto", choices=["auto", "vanilla", "nurec"],
+                   help="scoring rules: auto (NuRec if records carry nurec_data), vanilla (NAVSIM v2.2), or nurec")
     m = sub.add_parser("merge", help="merge shards, add two-frame EC, write the CSV")
     m.add_argument("--stages", required=True, help="glob of stage pickle files")
     m.add_argument("--output", type=Path, required=True)

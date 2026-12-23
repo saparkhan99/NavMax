@@ -262,22 +262,27 @@ def points_in_map_polygons_batch(
     return [merged[i, :len(points[i]), :packed[i].num_polygons] for i in range(batch)]
 
 
-def state_array_to_coords_torch(states: torch.Tensor) -> torch.Tensor:
+def state_array_to_coords_torch(states: torch.Tensor, vehicle_params=None) -> torch.Tensor:
     """Torch equivalent of NAVSIM `state_array_to_coords_array`, returning `[G,T,5,2]`."""
-    vehicle = get_pacifica_parameters()
+    if vehicle_params is not None:
+        width, length, rear_axle_to_center = float(vehicle_params[0]), float(vehicle_params[1]), float(vehicle_params[2])
+        half_length, half_width = length * 0.5, width * 0.5
+    else:
+        vehicle = get_pacifica_parameters()
+        half_length, half_width, rear_axle_to_center = vehicle.half_length, vehicle.half_width, vehicle.rear_axle_to_center
     heading = states[..., 2]
     c, s = heading.cos(), heading.sin()
-    center = states[..., :2] + vehicle.rear_axle_to_center * torch.stack((c, s), dim=-1)
+    center = states[..., :2] + rear_axle_to_center * torch.stack((c, s), dim=-1)
 
     def offset(lon: float, lat: float) -> torch.Tensor:
         return center + torch.stack((lon * c - lat * s, lon * s + lat * c), dim=-1)
 
     # BBCoordsIndex order: FL, RL, RR, FR, CENTER.
     return torch.stack(
-        (offset(vehicle.half_length, vehicle.half_width),
-         offset(-vehicle.half_length, vehicle.half_width),
-         offset(-vehicle.half_length, -vehicle.half_width),
-         offset(vehicle.half_length, -vehicle.half_width), center), dim=2)
+        (offset(half_length, half_width),
+         offset(-half_length, half_width),
+         offset(-half_length, -half_width),
+         offset(half_length, -half_width), center), dim=2)
 
 
 def _indices(types: Sequence, wanted: Sequence) -> List[int]:
