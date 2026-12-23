@@ -1,0 +1,7 @@
+NavMax
+Copyright 2026 The NavMax Authors
+
+This product contains GPU ports of algorithms from NAVSIM (https://github.com/autonomousvision/navsim),
+Copyright 2024 autonomousvision, licensed under the Apache License, Version 2.0: the PDM tracker / kinematic bicycle
+simulator, the PDM scorer metrics and the EPDMS aggregation. NAVSIM and the nuPlan devkit are runtime dependencies and
+are not redistributed here.

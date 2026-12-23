@@ -1,0 +1,188 @@
+"""
+EPDMS reward on the GPU (exact NAVSIM-v2 simulation + scoring) for reinforcement learning of driving policies.
+
+Per scene: the PDM-Closed reference proposal, the logged human trajectory and the G sampled ego trajectories are
+simulated together (LQR tracker + kinematic bicycle, 8 poses -> 41 states); every metric is the NAVSIM v2 one, against
+the logged (non-reactive) agents of the scene's record. Aggregation follows the official navtest contract:
+- EP normalised per candidate against the PDM reference only (as NAVSIM's independent per-trajectory calls, not
+  across the group);
+- the human penalty filter (a metric the human fails is set to 1 for the candidates; EP and HC are not filtered);
+- EPDMS = NC * DAC * DDC * TLC * (5 EP + 5 TTC + 2 LK + 2 HC + 2 EC) / 16, or / 14 without EC;
+- EC (two-frame extended comfort) against the policy's own trajectory on the previous frame of the log
+  (`prev_ego`, frames index `prev` / `prev_dt`), as NAVSIM pairs adjacent frames; frames without a predecessor drop EC
+  (/ 14).
+
+Nothing is patched on import: call `navmax.install_fast_map()` once per process for the banded map kernel
+(bit-identical results, faster).
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from typing import Dict, Optional, Sequence
+
+import numpy as np
+import torch
+from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
+
+from navsim.planning.simulation.planner.pdm_planner.scoring.pdm_scorer import PDMScorerConfig
+
+from navmax.full_scorer import (
+    _ttc_projected_geometry, history_comfort_batch, mark_initial_ego_intersections, packed_observation_to,
+    polygon_intersections_batch, progress_on_centerlines_batch, score_scene_full_gpu, two_frame_extended_comfort_gpu)
+from navmax.map_scorer import score_map_metrics_batch, state_array_to_coords_torch
+from navmax.records import PackedSceneReader
+from navmax.simulator import TorchPDMSimulator, interpolate_relative_poses_torch
+
+SUBSCORES = ("NC", "DAC", "DDC", "TLC", "EP", "TTC", "LK", "HC", "EC")
+WEIGHTS = {"EP": 5.0, "TTC": 5.0, "LK": 2.0, "HC": 2.0, "EC": 2.0}
+NUM_POSES, RATIO, HORIZON = 8, 5, 41
+
+
+class EPDMSReward:
+    """
+    records: directory of tensor records (`navmax.records`, `tools/build_records.py`), with `tokens.pt`.
+    frames: frame index npz (`tools/build_frame_index.py`): tokens, prev (previous frame's token, "" if none), prev_dt.
+        Needed only for extended comfort; with None no scene has a previous frame, so EC is skipped (/ 14).
+    agents: "gt" = the logged agents of the record (the evaluation's world); the only supported value.
+    device: torch device of simulation and scoring. load_workers: threads reading records.
+    score_chunk: scenes per batched scorer call (sets memory; scores are identical for any value).
+    use_ec: score two-frame extended comfort when `prev_ego` holds the scene's previous frame.
+
+    The attributes `reader` (any object with `get(token)` / `__contains__`), `prev` ({token: (prev token, dt)}),
+    `pool` and `score_chunk` may be replaced after construction (e.g. `navmax.records.ResidentReader`).
+    """
+
+    def __init__(self, records: str, frames: Optional[str] = None, agents: str = "gt", device: str = "cuda", load_workers: int = 16,
+                 score_chunk: int = 8, use_ec: bool = True):
+        if agents != "gt":
+            raise ValueError(f"agents={agents!r}: only the logged agents ('gt') are supported")
+        self.agents, self.device, self.score_chunk, self.use_ec = agents, torch.device(device), score_chunk, use_ec
+        self.reader = PackedSceneReader(records, lru_size=512)
+        self.prev = {}
+        if frames is not None:
+            index = np.load(frames, allow_pickle=True)
+            self.prev = {str(t): (str(p), float(d)) for t, p, d in zip(index["tokens"], index["prev"], index["prev_dt"])
+                         if p}
+        self.config = PDMScorerConfig(human_penalty_filter=False)
+        self.sampling = TrajectorySampling(num_poses=40, interval_length=0.1)
+        self.simulator = TorchPDMSimulator(self.sampling, device=str(self.device))
+        self.pool = ThreadPoolExecutor(max_workers=load_workers)
+
+    def previous(self, token: str):
+        return self.prev.get(token)
+
+    def _load(self, tokens):
+        return list(self.pool.map(self.reader.get, tokens))
+
+    def _requested(self, cache, candidates: torch.Tensor):
+        """[PDM reference, human, candidates] requested states [2 + G, 41, 11]."""
+        initial = torch.as_tensor(cache.initial_state, dtype=torch.float64, device=self.device)
+        rows = [torch.as_tensor(cache.pdm_requested_states, dtype=torch.float64, device=self.device)[None]]
+        rows.append(interpolate_relative_poses_torch(
+            torch.as_tensor(cache.human_relative_poses, dtype=torch.float64, device=self.device)[None],
+            initial[None], initial_time_us=[int(cache.initial_time_us)]))
+        rows.append(interpolate_relative_poses_torch(
+            candidates.double(), initial[None].expand(len(candidates), -1),
+            initial_time_us=[int(cache.initial_time_us)] * len(candidates)))
+        return torch.cat(rows), initial
+
+    @torch.no_grad()
+    def __call__(self, tokens: Sequence[str], ego: torch.Tensor, prev_ego: Optional[Dict[str, torch.Tensor]] = None,
+                 imagined=None) -> Dict[str, torch.Tensor]:
+        """tokens [B]; ego [B, G, 8, 3] rear-axle poses (x, y, heading) at 0.5 s in each scene's t0 ego frame;
+        prev_ego {previous token: [8, 3]} the policy's trajectory on the previous frame (EC). `imagined` must be None
+        (kept for signature compatibility).
+
+        Returns score [B, G] (EPDMS, float32), subscores [B, G, 9] (SUBSCORES order, float32; EC NaN without a
+        previous frame), has_ec [B, G] bool, human_nc_ttc [B, 2] (the human's raw NC and TTC)."""
+        if imagined is not None:
+            raise ValueError("imagined agents are not supported")
+        b, g = ego.shape[:2]
+        caches = self._load(list(tokens))
+        prev_links = [self.prev.get(t) if (self.use_ec and prev_ego is not None) else None for t in tokens]
+        prev_links = [l if (l is not None and l[0] in prev_ego) else None for l in prev_links]
+        prev_caches = dict(zip([l[0] for l in prev_links if l],
+                               self._load([l[0] for l in prev_links if l])))
+
+        requested, initials = [], []
+        for i, cache in enumerate(caches):
+            req, init = self._requested(cache, ego[i].to(self.device))
+            requested.append(req)
+            initials.append(init[None].expand(len(req), -1))
+        prev_tokens = list(prev_caches)
+        for t in prev_tokens:
+            c = prev_caches[t]
+            init = torch.as_tensor(c.initial_state, dtype=torch.float64, device=self.device)
+            requested.append(interpolate_relative_poses_torch(
+                prev_ego[t].to(self.device).double()[None], init[None], initial_time_us=[int(c.initial_time_us)]))
+            initials.append(init[None])
+        counts = [len(r) for r in requested]
+        simulated = list(self.simulator.simulate_proposals_torch(torch.cat(requested), torch.cat(initials)).split(counts))
+        prev_states = {t: s[0] for t, s in zip(prev_tokens, simulated[b:])}
+        states = simulated[:b]
+
+        results = self._score(states, caches, imagined)
+        return self._aggregate(states, caches, results, tokens, prev_links, prev_states, g)
+
+    def _score(self, states, caches, imagined):
+        """Full NAVSIM-v2 metrics of every simulated row, `score_chunk` scenes per batched call. `imagined` must be
+        None."""
+        if imagined is not None:
+            raise ValueError("imagined agents are not supported")
+        cfg = self.config
+        out = []
+        for lo in range(0, len(states), self.score_chunk):
+            hi = min(lo + self.score_chunk, len(states))
+            st, ca = states[lo:hi], caches[lo:hi]
+            maps = score_map_metrics_batch(st, ca, scene_batch_size=len(st))
+            coords = [state_array_to_coords_torch(s.double()) for s in st]
+            progress = progress_on_centerlines_batch(coords, [c.centerline for c in ca])
+            comfort = history_comfort_batch(st, [c.packed_history_states for c in ca])
+            packed = []
+            for s, coord, cache in zip(st, coords, ca):
+                gt = packed_observation_to(cache.packed_observation, self.device)
+                packed.append(mark_initial_ego_intersections(gt, coord[0, 0, :4]))
+            hits = polygon_intersections_batch([c[..., :4, :] for c in coords], packed)
+            projected = [_ttc_projected_geometry(s, c, p, 0.1, cfg.future_collision_horizon_window)
+                         for s, c, p in zip(st, coords, packed)]
+            projected_hits = polygon_intersections_batch([p[0] for p in projected], [p[1] for p in projected])
+            for j, (s, cache) in enumerate(zip(st, ca)):
+                out.append(score_scene_full_gpu(s, cache, cfg, maps[j], None, progress[j], comfort[j], packed[j],
+                                                hits[j], projected_hits[j]))
+        return out
+
+    def _aggregate(self, states, caches, results, tokens, prev_links, prev_states, g):
+        b = len(caches)
+        sub = torch.full((b, g, len(SUBSCORES)), float("nan"), dtype=torch.float64, device=self.device)
+        gate = torch.ones(b, g, dtype=torch.float64, device=self.device)                # NC * DAC
+        human = torch.zeros(b, 2, dtype=torch.float64, device=self.device)        # the human's raw NC, TTC
+        for i, (s, cache, r) in enumerate(zip(states, caches, results)):
+            p, h = 2, 1
+            human[i] = torch.stack([r.multi_metrics[0, h], r.weighted_metrics[1, h]])
+            multi, weighted = r.multi_metrics.clone(), r.weighted_metrics.clone()   # [4, R] NC DAC TLC DDC; [5, R]
+            filt_multi = multi[:, h] == 0
+            filt_weighted = weighted[:, h] == 0
+            multi = torch.where(filt_multi[:, None], torch.ones_like(multi), multi)
+            weighted = torch.where(filt_weighted[:, None], torch.ones_like(weighted), weighted)
+            raw_gate = r.multi_metrics.prod(0)
+            cand = torch.arange(p, p + g, device=self.device)
+            norm = torch.maximum(r.progress_raw[0] * raw_gate[0], r.progress_raw[cand] * raw_gate[cand])
+            ep = torch.where(norm > self.config.progress_distance_threshold,
+                             (r.progress_raw[cand] / norm).clamp(0, 1), torch.ones_like(norm))
+            nc, dac, tlc, ddc = multi[0, cand], multi[1, cand], multi[2, cand], multi[3, cand]
+            ttc, lk, hc = weighted[1, cand], weighted[2, cand], r.weighted_metrics[3, cand]
+            ec = torch.full_like(ep, float("nan"))
+            link = prev_links[i]
+            if link is not None:
+                overlap = int(round(link[1] / 0.1))
+                prev = prev_states[link[0]]
+                ec = two_frame_extended_comfort_gpu(s[cand, :HORIZON - overlap],
+                                                    prev[overlap:][None].expand(g, -1, -1), 0.1)
+            sub[i] = torch.stack([nc, dac, ddc, tlc, ep, ttc, lk, hc, ec], -1)
+            gate[i] = nc * dac
+        has_ec = torch.isfinite(sub[..., 8])
+        weighted_sum = (5 * sub[..., 4] + 5 * sub[..., 5] + 2 * sub[..., 6] + 2 * sub[..., 7]
+                        + 2 * torch.nan_to_num(sub[..., 8]))
+        w = weighted_sum / torch.where(has_ec, 16.0, 14.0)
+        m = sub[..., 2] * sub[..., 3]
+        score = gate * m * w
+        return dict(score=score.float(), subscores=sub.float(), has_ec=has_ec, human_nc_ttc=human.float())

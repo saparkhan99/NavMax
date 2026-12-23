@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "navmax"
+version = "0.1.0"
+description = "GPU implementation of NAVSIM-v2 simulation and EPDMS scoring (double precision, exact geometry)"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+authors = [{name = "NavMax Authors"}]
+requires-python = ">=3.9"
+# The NAVSIM v2.2 devkit (`navsim`) and the nuPlan devkit (`nuplan`) are required as well; neither is on PyPI,
+# install them from their repositories (see README.md, "Installation").
+dependencies = [
+    "torch>=2.0",
+    "numpy",
+    "scipy",
+    "shapely>=2.0",
+    "pandas",
+    "pyyaml",
+    "tqdm",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+]
+
+[project.urls]
+"Companion project (DICE)" = "https://github.com/saparkhan99/DICE"
+
+[tool.setuptools]
+packages = ["navmax"]
