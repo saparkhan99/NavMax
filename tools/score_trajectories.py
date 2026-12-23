@@ -111,19 +111,8 @@ def score(a):
         simulated = list(simulator.simulate_proposals_torch(requested_all, initial_all, wheel_base=wb_all).split(counts, 0))
         use_nurec = (a.nurec_mode == "nurec") or (a.nurec_mode == "auto" and any(getattr(s, "nurec_data", None) is not None for s in scenes))
         if use_nurec:
-            from navmax.full_scorer import TorchPDMResult, packed_observation_to, polygon_intersections_batch
-            from navmax.map_scorer import state_array_to_coords_torch
-            from navmax.nurec import score_nurec_scene_gpu
-            coords = [state_array_to_coords_torch(st.double(), getattr(s, "vehicle_params", None)) for st, s in zip(simulated, scenes)]
-            packed = [packed_observation_to(s.packed_observation, a.device) for s in scenes]
-            hits = polygon_intersections_batch([c[..., :4, :] for c in coords], packed)
-            results = []
-            for st, s, c_i, p_i, h_i in zip(simulated, scenes, coords, packed, hits):
-                nc, dac, ep, _, coll_t = score_nurec_scene_gpu(st, s, c_i, p_i, h_i, config.progress_distance_threshold)
-                ones = torch.ones_like(nc)
-                multi = torch.stack((nc, dac, ones, ones))
-                weighted = torch.stack((ep, ones, ones, ones, torch.zeros_like(nc)))
-                results.append(TorchPDMResult(multi, weighted, ep, coll_t, torch.full_like(coll_t, float("inf")), nc * dac * ep, None, c_i, None))
+            from navmax.nurec import score_nurec_batch_gpu
+            results = score_nurec_batch_gpu(simulated, scenes, config.progress_distance_threshold)
         else:
             results = score_scenes_full_gpu(simulated, scenes, config,
                                             scene_batch_size=min(a.score_scene_batch_size, len(scenes)))

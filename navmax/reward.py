@@ -52,13 +52,17 @@ class EPDMSReward:
     """
 
     def __init__(self, records: str, frames: Optional[str] = None, agents: str = "gt", device: str = "cuda", load_workers: int = 16,
-                 score_chunk: int = 8, use_ec: bool = True, nurec_mode: str = "auto"):
+                 score_chunk: int = 8, use_ec: bool = True, nurec_mode: str = "auto",
+                 simulator: str = "pdm"):
         if agents != "gt":
             raise ValueError(f"agents={agents!r}: only the logged agents ('gt') are supported")
         if nurec_mode not in ("auto", "vanilla", "nurec"):
             raise ValueError(f"nurec_mode={nurec_mode!r}: expected 'auto', 'vanilla', or 'nurec'")
+        if simulator not in ("pdm", "nurec_mpc"):
+            raise ValueError(f"simulator={simulator!r}: expected 'pdm' or 'nurec_mpc'")
         self.agents, self.device, self.score_chunk, self.use_ec = agents, torch.device(device), score_chunk, use_ec
         self.nurec_mode = nurec_mode
+        self.simulator_kind = simulator
         self.reader = PackedSceneReader(records, lru_size=512)
         self.prev = {}
         if frames is not None:
@@ -67,7 +71,11 @@ class EPDMSReward:
                          if p}
         self.config = PDMScorerConfig(human_penalty_filter=False)
         self.sampling = TrajectorySampling(num_poses=40, interval_length=0.1)
-        self.simulator = TorchPDMSimulator(self.sampling, device=str(self.device))
+        if simulator == "nurec_mpc":
+            from navmax.mpc_simulator import TorchNuRecMPCSimulator
+            self.simulator = TorchNuRecMPCSimulator(self.sampling, device=str(self.device))
+        else:
+            self.simulator = TorchPDMSimulator(self.sampling, device=str(self.device))
         self.pool = ThreadPoolExecutor(max_workers=load_workers)
 
     def previous(self, token: str):
@@ -88,6 +96,63 @@ class EPDMSReward:
             initial_time_us=[int(cache.initial_time_us)] * len(candidates)))
         return torch.cat(rows), initial
 
+    def _interpolate_per_scene(self, rel_poses: torch.Tensor, initials: torch.Tensor,
+                               initial_time_us: Sequence[int], source_interval: float = 0.5,
+                               target_interval: float = 0.1) -> torch.Tensor:
+        """Exact batched port of `interpolate_relative_poses_torch` over `[B, M, 8, 3]`.
+
+        Builds the tiny microsecond rounding grid only ONCE per scene (`B` iterations,
+        never `B * M`), keeping exact timestamp rounding parity with NAVSIM.
+        """
+        b, m, source_count = rel_poses.shape[:3]
+        rel = rel_poses.to(dtype=torch.float64)
+        init = initials.to(device=rel.device, dtype=torch.float64)
+        heading = init[:, 2]
+        c, s = heading.cos()[:, None, None], heading.sin()[:, None, None]
+        x, y = rel[..., 0], rel[..., 1]
+        abs_p = torch.empty_like(rel)
+        abs_p[..., 0] = init[:, None, None, 0] + x * c - y * s
+        abs_p[..., 1] = init[:, None, None, 1] + x * s + y * c
+        dh = rel[..., 2] + heading[:, None, None]
+        abs_p[..., 2] = torch.atan2(torch.sin(dh), torch.cos(dh))
+        source_pose = torch.cat((init[:, None, None, :3].expand(b, m, 1, 3), abs_p), dim=2)  # [B, M, 9, 3]
+
+        target_count = int(round(source_count * source_interval / target_interval)) + 1
+        src_us_np = np.empty((b, source_count + 1), dtype=np.int64)
+        qry_us_np = np.empty((b, target_count), dtype=np.int64)
+        s_idx = np.arange(source_count, dtype=np.float64) + 1.0
+        q_idx = np.arange(target_count, dtype=np.float64)
+        for i, val in enumerate(initial_time_us):
+            sec = int(val) / 1e6
+            src_us_np[i, 0] = int(val)
+            src_us_np[i, 1:] = ((s_idx * source_interval + sec) * 1e6).astype(np.int64)
+            qry_us_np[i] = ((q_idx * target_interval + sec) * 1e6).astype(np.int64)
+        src_us = torch.as_tensor(src_us_np, dtype=torch.float64, device=rel.device)
+        qry_us = torch.as_tensor(qry_us_np, dtype=torch.float64, device=rel.device)
+        left = torch.searchsorted(src_us, qry_us, right=True).sub(1).clamp(0, source_count - 1)  # [B, T]
+        right_us = torch.gather(src_us, 1, left + 1)
+        left_us = torch.gather(src_us, 1, left)
+        frac = ((qry_us - left_us) / (right_us - left_us)).clamp(0, 1)  # [B, T]
+        right = left + 1
+
+        left_idx = left[:, None, :, None].expand(b, m, target_count, 3)
+        right_idx = right[:, None, :, None].expand(b, m, target_count, 3)
+        p0 = torch.gather(source_pose, 2, left_idx)
+        p1 = torch.gather(source_pose, 2, right_idx)
+        f = frac[:, None, :]
+        pose = p0 + f[..., None] * (p1 - p0)
+        ang_d = p1[..., 2] - p0[..., 2]
+        ang_d = torch.atan2(torch.sin(ang_d), torch.cos(ang_d))
+        ang = p0[..., 2] + f * ang_d
+        pose[..., 2] = torch.atan2(torch.sin(ang), torch.cos(ang))
+
+        output = torch.zeros((b, m, target_count, 11), dtype=torch.float64, device=rel.device)
+        output[..., :3] = pose
+        first = (left == 0)[:, None, :, None]
+        dynamic = init[:, None, None, 3:8] * (1.0 - f)[..., None]
+        output[..., 3:8] = torch.where(first, dynamic, torch.zeros_like(dynamic))
+        return output
+
     @torch.no_grad()
     def __call__(self, tokens: Sequence[str], ego: torch.Tensor, prev_ego: Optional[Dict[str, torch.Tensor]] = None,
                  imagined=None) -> Dict[str, torch.Tensor]:
@@ -106,32 +171,52 @@ class EPDMSReward:
         prev_caches = dict(zip([l[0] for l in prev_links if l],
                                self._load([l[0] for l in prev_links if l])))
 
-        requested, initials = [], []
-        for i, cache in enumerate(caches):
-            req, init = self._requested(cache, ego[i].to(self.device))
-            requested.append(req)
-            initials.append(init[None].expand(len(req), -1))
+        ego_dev = ego.to(self.device, dtype=torch.float64)
+        init_all = torch.as_tensor(np.stack([c.initial_state for c in caches]), dtype=torch.float64, device=self.device)
+        pdm_all = torch.as_tensor(np.stack([c.pdm_requested_states for c in caches]), dtype=torch.float64, device=self.device)
+        human_ok = all(c.human_relative_poses is not None for c in caches)
+        if human_ok:
+            human_all = torch.as_tensor(np.stack([c.human_relative_poses for c in caches]), dtype=torch.float64, device=self.device)
+            rel_all = torch.cat((human_all[:, None], ego_dev), dim=1)  # [B, 1 + G, 8, 3]
+            times_all = [int(c.initial_time_us) for c in caches]
+            interp_all = self._interpolate_per_scene(rel_all, init_all, times_all)  # [B, 1 + G, 41, 11]
+            req_scenes = torch.cat((pdm_all[:, None], interp_all), dim=1)  # [B, 2 + G, 41, 11]
+            requested = [req_scenes.reshape(b * (2 + g), req_scenes.shape[2], 11)]
+            initials = [init_all[:, None].expand(b, 2 + g, 11).reshape(b * (2 + g), 11)]
+            counts = [2 + g] * b
+        else:
+            requested, initials, counts = [], [], []
+            for i, cache in enumerate(caches):
+                req, init = self._requested(cache, ego_dev[i])
+                requested.append(req)
+                initials.append(init[None].expand(len(req), -1))
+                counts.append(len(req))
+
         prev_tokens = list(prev_caches)
-        for t in prev_tokens:
-            c = prev_caches[t]
-            init = torch.as_tensor(c.initial_state, dtype=torch.float64, device=self.device)
-            requested.append(interpolate_relative_poses_torch(
-                prev_ego[t].to(self.device).double()[None], init[None], initial_time_us=[int(c.initial_time_us)]))
-            initials.append(init[None])
-        counts = [len(r) for r in requested]
+        if prev_tokens:
+            p_init = torch.as_tensor(np.stack([prev_caches[t].initial_state for t in prev_tokens]),
+                                     dtype=torch.float64, device=self.device)
+            p_rel = torch.stack([prev_ego[t].to(self.device, dtype=torch.float64) for t in prev_tokens], dim=0)
+            p_times = [int(prev_caches[t].initial_time_us) for t in prev_tokens]
+            requested.append(interpolate_relative_poses_torch(p_rel, p_init, initial_time_us=p_times))
+            initials.append(p_init)
+            counts.extend([1] * len(prev_tokens))
+
         has_custom_wb = any(getattr(c, "vehicle_params", None) is not None for c in caches)
         if has_custom_wb:
-            wb_rows = []
-            for c, cnt in zip(caches, counts[:b]):
-                vp = getattr(c, "vehicle_params", None)
-                wb_val = float(vp[3]) if vp is not None else float(self.simulator.wheel_base)
-                wb_rows.append(torch.full((cnt,), wb_val, dtype=torch.float64, device=self.device))
-            for cnt in counts[b:]:
-                wb_rows.append(torch.full((cnt,), float(self.simulator.wheel_base), dtype=torch.float64, device=self.device))
+            wb_vals = [float(c.vehicle_params[3]) if getattr(c, "vehicle_params", None) is not None
+                       else float(self.simulator.wheel_base) for c in caches]
+            wb_rows = [torch.full((cnt,), wb_v, dtype=torch.float64, device=self.device)
+                       for wb_v, cnt in zip(wb_vals, counts[:b])]
+            if prev_tokens:
+                wb_rows.append(torch.full((len(prev_tokens),), float(self.simulator.wheel_base),
+                                          dtype=torch.float64, device=self.device))
             wb_all = torch.cat(wb_rows)
         else:
             wb_all = None
-        simulated = list(self.simulator.simulate_proposals_torch(torch.cat(requested), torch.cat(initials), wheel_base=wb_all).split(counts))
+        req_cat = requested[0] if len(requested) == 1 else torch.cat(requested)
+        init_cat = initials[0] if len(initials) == 1 else torch.cat(initials)
+        simulated = list(self.simulator.simulate_proposals_torch(req_cat, init_cat, wheel_base=wb_all).split(counts))
         prev_states = {t: s[0] for t, s in zip(prev_tokens, simulated[b:])}
         states = simulated[:b]
 
@@ -152,7 +237,7 @@ class EPDMSReward:
             raise ValueError("imagined agents are not supported")
         cfg = self.config
         from navmax.full_scorer import TorchPDMResult
-        from navmax.nurec import score_nurec_scene_gpu
+        from navmax.nurec import score_nurec_batch_gpu, score_nurec_scene_gpu
 
         out = []
         for lo in range(0, len(states), self.score_chunk):
@@ -160,20 +245,7 @@ class EPDMSReward:
             st, ca = states[lo:hi], caches[lo:hi]
             is_nr = [self._use_nurec(c) for c in ca]
             if all(is_nr):
-                coords = [state_array_to_coords_torch(s.double(), getattr(c, "vehicle_params", None))
-                          for s, c in zip(st, ca)]
-                packed = [packed_observation_to(c.packed_observation, self.device) for c in ca]
-                hits = polygon_intersections_batch([c[..., :4, :] for c in coords], packed)
-                for j, (s, cache) in enumerate(zip(st, ca)):
-                    nc, dac, ep, contact_t, coll_t = score_nurec_scene_gpu(
-                        s, cache, coords[j], packed[j], hits[j], cfg.progress_distance_threshold
-                    )
-                    ones = torch.ones_like(nc)
-                    multi = torch.stack((nc, dac, ones, ones))
-                    weighted = torch.stack((ep, ones, ones, ones, torch.zeros_like(nc)))
-                    scores = nc * dac * ep
-                    out.append(TorchPDMResult(multi, weighted, ep, coll_t, torch.full_like(coll_t, float("inf")),
-                                              scores, None, coords[j], None))
+                out.extend(score_nurec_batch_gpu(st, ca, cfg.progress_distance_threshold))
                 continue
 
             maps = score_map_metrics_batch(st, ca, scene_batch_size=len(st))

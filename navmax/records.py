@@ -112,8 +112,10 @@ class ResidentReader:
     def __init__(self, root, tokens, prev_tokens, dev, fast_gpu_scorer=None, workers: int = 16):
         if fast_gpu_scorer is None:
             from navmax import fast_map as fast_gpu_scorer
+        from navmax import nurec as _nurec
         root = Path(root)
         fast_gpu_scorer.CACHE_SIZE = 10 ** 9
+        _nurec.NUREC_CACHE_SIZE = 10 ** 9
         self.records = {}
 
         def read(tok):
@@ -124,6 +126,8 @@ class ResidentReader:
             for tok, rec in pool.map(read, tokens):
                 rec = to_gpu(rec, dev)
                 fast_gpu_scorer._banded(rec.drivable_area_map._gpu_packed_polygon_map, dev, 1e-10)
+                if getattr(rec, "nurec_data", None) is not None:
+                    _nurec.get_nurec_gpu_data(rec, dev)
                 self.records[tok] = rec
             for tok, rec in pool.map(read, sorted(set(prev_tokens) - set(tokens))):
                 self.records[tok] = SimpleNamespace(initial_state=rec.initial_state, initial_time_us=rec.initial_time_us)
@@ -151,6 +155,7 @@ class HybridReader:
             from navmax import fast_map as fast_gpu_scorer
         self.res, self.disk, self.fgs, self.keep = resident, disk, fast_gpu_scorer, keep
         self.recent, self.lock = collections.deque(), threading.Lock()
+        self.recent_nurec = collections.deque()
         self.n_res = self.n_disk = 0
 
     def __contains__(self, token):
@@ -163,14 +168,23 @@ class HybridReader:
         rec = self.disk.get(token)
         self.n_disk += 1
         m = getattr(getattr(rec, "drivable_area_map", None), "_gpu_packed_polygon_map", None)
-        if m is not None:
+        nd = getattr(rec, "nurec_data", None)
+        if m is not None or nd is not None:
             with self.lock:
-                self.recent.append(id(m))
-                while len(self.recent) > self.keep:
-                    old = self.recent.popleft()
-                    hit = self.fgs._cache.get(old)
-                    if hit is not None and old not in self.recent:
-                        self.fgs._cache.pop(old, None)
+                if m is not None:
+                    self.recent.append(id(m))
+                    while len(self.recent) > self.keep:
+                        old = self.recent.popleft()
+                        hit = self.fgs._cache.get(old)
+                        if hit is not None and old not in self.recent:
+                            self.fgs._cache.pop(old, None)
+                if nd is not None:
+                    self.recent_nurec.append(nd)
+                    while len(self.recent_nurec) > self.keep:
+                        old_nd = self.recent_nurec.popleft()
+                        if old_nd not in self.recent_nurec:
+                            from navmax.nurec import evict_nurec_gpu_cache
+                            evict_nurec_gpu_cache(old_nd)
         return rec
 
 

@@ -1,10 +1,16 @@
-# NavMax: NAVSIM scoring on the GPU
+# NavMax: NAVSIM and NuRec scoring on the GPU
 
-NavMax computes NAVSIM-v2's driving score (EPDMS) on the GPU. Give it trajectories, and it simulates and scores them
-exactly as NAVSIM's official evaluator does: same simulator, all nine metrics (collisions, drivable area, driving
-direction, traffic lights, progress, time to collision, lane keeping, history and extended comfort), same aggregation.
-It is fast enough to score every candidate of every training scene, so it can serve as a reward for reinforcement
-learning, as labels for a learned trajectory scorer, or as a quick `navtest` evaluator.
+This repository provides two GPU-accelerated simulation and scoring backends in one package:
+
+- **NavMax** — GPU port of **NAVSIM v2.2**'s PDM pipeline (LQR tracker, kinematic bicycle simulator, and all nine
+  EPDMS metrics: collisions, drivable area, driving direction, traffic lights, progress, time to collision, lane
+  keeping, history and extended comfort).
+- **NavMax-NuRec** — GPU port of **NuRec / AlpaSim**'s pipeline (linear MPC + dynamic bicycle controller
+  `TorchNuRecMPCSimulator` and `NC * DAC * EP` scoring: rounded-rectangle bumper collisions, 3D overpass road-edge
+  DAC, and GT-path 4 m corridor progress). See [docs/NUREC.md](docs/NUREC.md) for details.
+
+Both match their CPU reference evaluators and are fast enough to score every candidate of every training scene,
+serving as a reward for reinforcement learning, labels for a learned trajectory scorer, or a fast evaluator.
 
 NavMax is the reward and label engine of [DICE](https://github.com/saparkhan99/DICE).
 
@@ -15,6 +21,8 @@ NavMax is the reward and label engine of [DICE](https://github.com/saparkhan99/D
 time per scene against the number of candidates per scene.*
 
 ## How good is it
+
+### NavMax (NAVSIM v2.2)
 
 **Same scores.** On all 12,146 `navtest` scenes with Latent TransFuser (LTF), NavMax matches the official evaluator:
 
@@ -36,7 +44,36 @@ Eight of the nine metrics are identical in every scene; ego progress differs by 
 A full `navtest` evaluation (12,146 scenes) takes about 2 minutes on 4 GPUs. Scoring one training step of DICE
 (512 scenes x 705 trajectories) takes 12.7 s on 4 GPUs instead of 144 s on 64 CPU cores.
 
+---
+
+### NavMax-NuRec (NuRec / AlpaSim)
+
+**Same scores.** On 4 NuRec `26.01` clips x 8,192 vocab (`32,768` trajectories) vs. CPU `pdm_score_full_v2`
+(`float16` outputs), while leaving vanilla NAVSIM records (`nurec_data=None`) unchanged:
+
+| Metric | `fp16` exact | Parity (`\|diff\| <= 1e-3`) | Mean `\|diff\|` | Max `\|diff\|` |
+|---|---:|---:|---:|---:|
+| Composite Score (`NC * DAC * EP`) | 100.00% (0/32,768) | 100.00% | `3.17e-5` | `2.44e-4` |
+| No-at-Fault Collision (NC) | 100.00% (0/32,768) | 100.00% | `0.00e+0` | `0.00e+0` |
+| Drivable Area Compliance (DAC) | 100.00% (0/32,768) | 100.00% | `0.00e+0` | `0.00e+0` |
+| Ego Progress (EP) | 100.00% (0/32,768) | 100.00% | `5.09e-5` | `2.44e-4` |
+
+**Much faster.** Wall-clock time for `1,551` clips x `8,192` vocab (`12.7M` trajectories, `26.04` projected from
+measured `26.01` `122`-clip runs):
+
+| Pipeline | Wall-Clock (`26.04`\*) | Speedup |
+|---|---:|---:|
+| Default CPU (`1x H200` + `32` CPU cores) | `~8.2 hrs` | `1.0x` |
+| Scaled CPU (`4x H200` + `128` CPU cores) | `~2.3 hrs` | `~3.5x` |
+| **NavMax-NuRec (`4x H200`)** | **`~18.7 min`** | **`~26x`** (`~7.5x` vs. scaled) |
+
+*\*Measured on `26.01` (`122` clips x `8,192` = `999,424` trajectories): `4x H200` GPU scoring takes `34.0 s` vs.
+`136.7 s` (`128` CPU cores) / `221.5 s` (`32` CPU cores); `4x H200` MPC sim takes `54.5 s` (`B=12`, `~28 GB/GPU`) or
+`84.4 s` (`B=1`, `~3.4 GB/GPU`) vs. `527.5 s` for unoptimized `4x H200` MPC.*
+
 ## Installation
+
+### NavMax (NAVSIM v2.2)
 
 NavMax runs on top of the NAVSIM v2.2 devkit:
 
@@ -63,9 +100,38 @@ were tested in a fresh environment.
 Set NAVSIM's usual environment variables (`OPENSCENE_DATA_ROOT`, `NUPLAN_MAPS_ROOT`, `NAVSIM_EXP_ROOT`,
 `NAVSIM_DEVKIT_ROOT`) as in NAVSIM's guide. All commands below run from the folder that holds `navsim` and `NavMax`.
 
+---
+
+### NavMax-NuRec (NuRec / AlpaSim)
+
+1. **Set up AlpaSim & NuRec data.** Follow NVIDIA's official guides to install AlpaSim and download NuRec scenes and
+   maps:
+   - **AlpaSim simulator & setup:** https://github.com/NVlabs/alpasim
+   - **NuRec dataset (scenes & maps):** https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles-NuRec
+
+   Generate (or obtain) the NuRec metric caches (`metric_cache/`) and maps (`maps/`) with your NuRec-enabled NAVSIM fork.
+
+2. **Install CUDA PyTorch, Triton, and NavMax.**
+
+```bash
+pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu128
+pip install triton
+pip install -e NavMax
+```
+
+> **Note:** First-time Triton kernel compilation requires a C compiler (`gcc`). If `/usr/bin/gcc` is not installed, set
+> `export CC=/path/to/gcc` (for example from a conda environment); compiled kernels are cached under `~/.triton/cache`.
+
+3. **Trajectory vocabulary.** If scoring a fixed vocabulary (e.g., 8,192 k-means clustered trajectories shaped
+   `[K, 40, 3]` at 10 Hz or `[K, 8, 3]` at 2 Hz in ego `(x, y, heading)` coordinates), download or generate the
+   vocabulary `.npy` from your planner repo (such as `test_8192_kmeans.npy` from DriveSuprim / Hydra-MDP / NAVSIM
+   vocabulary scripts).
+
 ## Usage
 
-### Prepare a split once
+### NavMax (NAVSIM v2.2)
+
+#### Prepare a split once
 
 NavMax reads a compact tensor version of NAVSIM's metric cache. Build the metric cache with NAVSIM, then convert it:
 
@@ -77,7 +143,7 @@ python NavMax/tools/build_records.py --metric-cache $NAVSIM_EXP_ROOT/metric_cach
 export NAVMAX_RECORDS=$NAVSIM_EXP_ROOT/navmax_navtest
 ```
 
-### Example 1: evaluate a driving model on navtest (LTF)
+#### Example 1: evaluate a driving model on navtest (LTF)
 
 Run NAVSIM's Latent TransFuser baseline from its public checkpoint and score it on the GPU:
 
@@ -100,7 +166,7 @@ Any model works the same way: `score_trajectories.sh` takes a file with `tokens`
 NAVMAX_METRIC_CACHE=$NAVSIM_EXP_ROOT/metric_cache_navtest bash NavMax/tools/score_trajectories_cpu.sh ltf_navtest.npz
 ```
 
-### Example 2: score many candidates per scene
+#### Example 2: score many candidates per scene
 
 For a planner that proposes several trajectories and lets a learned scorer pick one, NavMax gives every candidate its
 true EPDMS and sub-scores: labels to train the scorer with, or a check of how good its picks are.
@@ -115,7 +181,7 @@ python NavMax/examples/score_candidates.py --pool ltf_navtest.npz --variations 6
 
 It prints the mean candidate score, the score of the best candidate per scene, and the score of the planner's own pick.
 
-### Example 3: a reward for reinforcement learning
+#### Example 3: a reward for reinforcement learning
 
 ```python
 from navmax import EPDMSReward, install_fast_map
@@ -133,11 +199,80 @@ driven 0.5 s earlier; to include it, also pass a frame index (`tools/build_frame
 trajectories ([docs/DETAILS.md](docs/DETAILS.md#epdmsreward)). [DICE](https://github.com/saparkhan99/DICE) trains a
 generator, an edit policy and a scorer this way.
 
+---
+
+### NavMax-NuRec (NuRec / AlpaSim)
+
+NavMax-NuRec accelerates both trajectory simulation (`TorchNuRecMPCSimulator`) and EPDMS scoring on NuRec / AlpaSim
+scenes, making it fast enough to re-score large vocabularies or score dynamically changing trajectories during training.
+
+#### 1. Convert NuRec metric caches once
+
+```bash
+export NUREC_MAP_ROOT=/path/to/nurec/26.01/maps
+
+PYTHONPATH=/path/to/nurec_navsim_fork \
+python NavMax/tools/build_records.py \
+    --metric-cache /path/to/nurec/26.01/metric_cache \
+    --output $NAVSIM_EXP_ROOT/navmax_nurec_2601
+```
+
+#### 2. Score trajectories on GPU (CLI)
+
+```bash
+# Run one shard per GPU (e.g. --shard 0..3 --num-shards 4) and merge to CSV
+python NavMax/tools/score_trajectories.py score \
+    --trajectories trajs.npz \
+    --records $NAVSIM_EXP_ROOT/navmax_nurec_2601 \
+    --stage-output out/stage_0.pkl \
+    --nurec-mode auto \
+    --device cuda
+
+python NavMax/tools/score_trajectories.py merge \
+    --stages 'out/stage_*.pkl' \
+    --output out/epdms.csv \
+    --device cuda
+```
+
+#### 3. Score vocabularies or dynamic trajectories in Python
+
+```python
+from navmax import EPDMSReward, install_fast_map
+
+install_fast_map()
+reward = EPDMSReward(
+    records="navmax_nurec_2601",
+    device="cuda",
+    nurec_mode="nurec",       # NuRec rules (NC * DAC * EP)
+    simulator="nurec_mpc",    # GPU linear MPC + dynamic bicycle controller
+)
+
+# trajectories: [B, G, 8, 3] ego-frame (x, y, heading) at 0.5 s steps
+out = reward(tokens, trajectories)
+out["score"]                  # [B, G] NC * DAC * EP
+out["subscores"]              # [B, G, 9]
+```
+
+Pass `nurec_mode="vanilla"` to force standard NAVSIM v2.2 rules, or `simulator="pdm"` to use the LQR + kinematic
+bicycle simulator.
+
+#### 4. Optional: verify GPU vs. CPU parity
+
+```bash
+PYTHONPATH=/path/to/nurec_navsim_fork NUREC_MAP_ROOT=/path/to/nurec/26.01/maps \
+python NavMax/tools/validate/validate_nurec.py \
+    --metric-cache /path/to/nurec/26.01/metric_cache \
+    --records $NAVSIM_EXP_ROOT/navmax_nurec_2601 \
+    --trajectories trajs.npz \
+    --device cuda
+```
+
 ## More
 
 - [docs/DETAILS.md](docs/DETAILS.md): the two aggregates, the full API, all tools, the NAVSIM version and dependencies.
 - [docs/ACCURACY.md](docs/ACCURACY.md) and [docs/SPEED.md](docs/SPEED.md): how the numbers above were measured.
 - [docs/RECORDS.md](docs/RECORDS.md): the record format.
+- [docs/NUREC.md](docs/NUREC.md): NuRec scoring rules, parity tables, speedup and record-building notes.
 
 ## Acknowledgements
 
